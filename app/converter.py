@@ -6,15 +6,22 @@ index, weights and momentum are copied together, and the target shards tile
 evenly, the remainder rows are handed to the lowest-numbered target ranks
 first.
 
-The converter never holds more than ``CONVERT_BUFFER_ROWS`` rows of weights
-(plus the matching momentum rows) in memory.  Source shards are memory
-mapped; only the current window of at most 256 rows is materialised.
+Memory contract (source inspection -> output verification):
+
+* Source shards are memory mapped; the mappings are not buffered rows.
+* Every materialised array -- validation windows, copy windows, and the
+  final output verification -- holds at most ``CONVERT_BUFFER_ROWS`` rows of
+  one array (weights or momentum), i.e. at most 256 rows per array.
+* :class:`ConversionStats.peak_buffered_rows` reports the largest window the
+  job actually used, including both validation phases, and is meaningful
+  even when the job fails.
 """
 
 from __future__ import annotations
 
 import io
 import os
+import shutil
 import tempfile
 import zipfile
 from dataclasses import dataclass
@@ -33,6 +40,23 @@ MAX_TARGET_RANKS = 3
 
 class ConversionError(Exception):
     pass
+
+
+class PeakBufferTracker:
+    """Remembers the largest materialised window seen anywhere in the job."""
+
+    def __init__(self, cap_rows: int):
+        self.cap_rows = cap_rows
+        self.peak = 0
+
+    def record(self, rows: int) -> None:
+        if rows > self.cap_rows:
+            # Defensive: every call site bounds its windows already.
+            raise ConversionError(
+                f"internal buffer limit exceeded: {rows} > {self.cap_rows} rows"
+            )
+        if rows > self.peak:
+            self.peak = rows
 
 
 @dataclass
@@ -80,9 +104,12 @@ class ConversionStats:
     n_cols: int
     dtype: str
     plans: List[TargetShardPlan]
+    # Largest window actually materialised, including source validation and
+    # the output self-check.  Populated even when the job later fails.
     peak_buffered_rows: int = 0
     dest_directory: str = ""
     rows_copied: int = 0
+    succeeded: bool = False
 
 
 def _package_npz(
@@ -117,38 +144,42 @@ def convert(
     dest_directory: str,
     buffer_rows: int = CONVERT_BUFFER_ROWS,
     progress_cb: Optional[Callable[[int, int], None]] = None,
+    peak_cb: Optional[Callable[[int], None]] = None,
 ) -> ConversionStats:
     """Convert the checkpoint of ``step`` into ``target_ranks`` shards.
 
     Raises :class:`cp.CheckpointError` (missing rows / overlap / step-label
-    mismatch) or :class:`ConversionError` for bad parameters.  On failure the
-    destination directory is removed so no partial result is downloadable.
+    mismatch / truncated or CRC-bad member) or :class:`ConversionError` for
+    bad parameters.  On any failure the whole destination directory is
+    removed, so no partial result is ever downloadable.
+
+    From source inspection through output verification, no more than
+    ``buffer_rows`` rows of a single weights/momentum array are buffered at
+    once (memory-mapped source pages excluded).  ``peak_cb`` (if given) is
+    called with the running peak after every materialised window.
     """
     if buffer_rows <= 0:
         raise ConversionError("buffer_rows must be positive")
-    src_dir = cp.step_directory(root, step)
-    info = cp.load_and_validate(src_dir, expected_step=step)
-    if info.n_shards != SOURCE_RANKS:
-        raise ConversionError(
-            f"source checkpoint has {info.n_shards} shards, this tool handles {SOURCE_RANKS}"
-        )
-    plans = plan_partition(info.total_rows, target_ranks)
-    dtype = np.dtype(info.dtype)
+    tracker = PeakBufferTracker(buffer_rows)
 
-    os.makedirs(dest_directory, exist_ok=True)
-    # Re-open every source shard as an mmap reader: no row data is held yet.
-    readers: List[Tuple[NpyStreamReader, NpyStreamReader]] = []
+    def observe(rows: int) -> None:
+        tracker.record(rows)
+        if peak_cb is not None:
+            peak_cb(tracker.peak)
+
+    src_dir = cp.step_directory(root, step)
+    # Full streaming validation first: CRC of every member, every row scanned
+    # in <= buffer_rows windows, with mmap readers handed back for reuse.
+    info, opened = cp.open_validated(
+        src_dir, expected_step=step, buffer_rows=buffer_rows, peak_cb=observe
+    )
     try:
-        for shard in info.shards:
-            w_path = _extract_member_tmp(shard.path, f"{cp.WEIGHTS_KEY}.npy")
-            m_path = _extract_member_tmp(shard.path, f"{cp.MOMENTUM_KEY}.npy")
-            try:
-                readers.append((NpyStreamReader(w_path), NpyStreamReader(m_path)))
-            except Exception:
-                for p in (w_path, m_path):
-                    if os.path.exists(p):
-                        os.unlink(p)
-                raise
+        if info.n_shards != SOURCE_RANKS:
+            raise ConversionError(
+                f"source checkpoint has {info.n_shards} shards, this tool handles {SOURCE_RANKS}"
+            )
+        plans = plan_partition(info.total_rows, target_ranks)
+        dtype = np.dtype(info.dtype)
 
         stats = ConversionStats(
             step=step,
@@ -160,6 +191,13 @@ def convert(
             plans=plans,
             dest_directory=dest_directory,
         )
+        # Index mirrors info.shards (ranks 0..n-1); reuse the validation
+        # mappings instead of extracting the source members a second time.
+        readers: List[Tuple[NpyStreamReader, NpyStreamReader]] = [
+            (dict(o.readers)[cp.WEIGHTS_KEY], dict(o.readers)[cp.MOMENTUM_KEY])
+            for o in opened
+        ]
+        os.makedirs(dest_directory, exist_ok=True)
         rows_done = 0
         for plan in plans:
             w_tmp = tempfile.NamedTemporaryFile(
@@ -177,22 +215,30 @@ def convert(
                     row = plan.start_row
                     while row < plan.end_row:
                         end = min(row + buffer_rows, plan.end_row)
-                        # Materialise at most (end-row) rows.  A window that
-                        # spans two source shards is split at the boundary, so
-                        # each read still comes straight from the mmap slice.
+                        # Materialise at most (end-row) rows of one array at
+                        # a time.  A window spanning two source shards is
+                        # split at the boundary, so each read stays in cap.
                         cursor = row
                         while cursor < end:
                             shard_idx, local_start = cp.locate_row(info.shards, cursor)
-                            shard_end = info.shards[shard_idx].start_row + info.shards[shard_idx].n_rows
-                            local_end = min(local_start + (end - cursor), shard_end - info.shards[shard_idx].start_row)
+                            shard = info.shards[shard_idx]
+                            shard_end = shard.start_row + shard.n_rows
+                            local_end = min(
+                                local_start + (end - cursor),
+                                shard_end - shard.start_row,
+                            )
                             w_reader, m_reader = readers[shard_idx]
-                            w_writer.write_rows(w_reader.read_rows(local_start, local_end))
-                            m_writer.write_rows(m_reader.read_rows(local_start, local_end))
+                            w_window = w_reader.read_rows(local_start, local_end)
+                            observe(w_window.shape[0])
+                            w_writer.write_rows(w_window)
+                            m_window = m_reader.read_rows(local_start, local_end)
+                            observe(m_window.shape[0])
+                            m_writer.write_rows(m_window)
                             cursor += local_end - local_start
-                        held = end - row
-                        stats.peak_buffered_rows = max(stats.peak_buffered_rows, held)
+                        stats.peak_buffered_rows = tracker.peak
+                        window_rows = end - row
                         row = end
-                        rows_done += held
+                        rows_done += window_rows
                         stats.rows_copied = rows_done
                         if progress_cb is not None:
                             progress_cb(rows_done, info.total_rows)
@@ -219,7 +265,7 @@ def convert(
             "source_ranks": info.n_shards,
             "conversion": {
                 "buffer_rows": buffer_rows,
-                "peak_buffered_rows": stats.peak_buffered_rows,
+                "peak_buffered_rows": tracker.peak,
                 "partition": [
                     {"rank": p.rank, "start_row": p.start_row, "end_row": p.end_row}
                     for p in plans
@@ -228,38 +274,19 @@ def convert(
         }
         cp.write_manifest(dest_directory, manifest)
 
-        # Self-check: the freshly written set must pass the same validator.
-        cp.load_and_validate(dest_directory, expected_step=step)
+        # Self-check: the freshly written set must pass the same streaming
+        # validator (full CRC + row coverage + every row scanned in windows),
+        # again never exceeding the per-array buffer cap.
+        cp.load_and_validate(
+            dest_directory, expected_step=step, buffer_rows=buffer_rows, peak_cb=observe
+        )
+        stats.peak_buffered_rows = tracker.peak
+        stats.succeeded = True
         return stats
     except BaseException:
-        # Roll back any partial output; the job must never look successful.
-        for name in os.listdir(dest_directory) if os.path.isdir(dest_directory) else []:
-            path = os.path.join(dest_directory, name)
-            if os.path.isfile(path) or os.path.islink(path):
-                os.unlink(path)
+        # Roll back the whole job directory so nothing partial is downloadable.
+        shutil.rmtree(dest_directory, ignore_errors=True)
         raise
     finally:
-        for reader_pair in readers:
-            for reader in reader_pair:
-                reader.close()
-                if os.path.exists(reader.path):
-                    os.unlink(reader.path)
-
-
-def _extract_member_tmp(npz_path: str, member: str) -> str:
-    """Extract one .npy member of an .npz into a temp file (mmap needs a path)."""
-    fd, tmp_path = tempfile.mkstemp(prefix=".src.", suffix=".npy")
-    os.close(fd)
-    try:
-        with zipfile.ZipFile(npz_path) as zf:
-            with zf.open(member) as src, open(tmp_path, "wb") as dst:
-                while True:
-                    chunk = src.read(1 << 20)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
-        return tmp_path
-    except BaseException:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
+        for opened_shard in opened:
+            opened_shard.close()

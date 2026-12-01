@@ -41,7 +41,7 @@
 <body>
 <header>
   <h1>训练检查点 Rank 缩编转换台</h1>
-  <p>源 {{ source_ranks }} 个 rank → 目标 {{ min_ranks }}～{{ max_ranks }} 个 rank ｜ 按全局行号连续均分，余行优先给小编号 rank ｜ 转换缓冲上限 256 行</p>
+  <p>源 {{ source_ranks }} 个 rank → 目标 {{ min_ranks }}～{{ max_ranks }} 个 rank ｜ 按全局行号连续均分，余行优先给小编号 rank ｜ 权重与动量各自缓冲上限 256 行（内存映射不计，校验阶段同样受限）</p>
 </header>
 <main>
   <section class="card">
@@ -61,7 +61,7 @@
         </label>
         <button id="btnConvert">开始转换</button>
       </div>
-      <p class="muted" style="margin-top:10px">校验失败（缺行 / 重叠 / 步号不符）会整套报错并回滚，不产生可下载文件。</p>
+      <p class="muted" style="margin-top:10px">校验覆盖行覆盖、步号、形状与数据类型；任一分片成员截断或 CRC 不符（即使只坏在末尾）都会整套报错、回滚本次输出，不产生可下载文件。</p>
       <div id="convMsg"></div>
     </div>
 
@@ -138,7 +138,7 @@ function jobCard(j){
   const err = j.error ? `<div class="err" style="margin-top:8px">${esc(j.error)}</div>` : "";
   return `<div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:10px">
     <div><b>任务 ${esc(j.job_id)}</b> · 源步 ${j.step} → ${j.target_ranks} rank · ${pill}
-      <span class="muted">${j.rows_done}/${j.total_rows} 行（${pct}%）· 峰值缓冲 ${j.peak_buffered_rows} 行</span></div>
+      <span class="muted">${j.rows_done}/${j.total_rows} 行（${pct}%）· 实测峰值缓冲 ${j.peak_buffered_rows} 行（含校验，失败任务同样记录）</span></div>
     <div class="bar" style="margin-top:8px"><div style="width:${pct}%"></div></div>
     <div class="muted" style="margin-top:6px">分片：<code>${esc(parts)}</code></div>
     ${dl}${err}

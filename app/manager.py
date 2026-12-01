@@ -118,7 +118,9 @@ class CheckpointManager:
 
     def describe_step(self, step: int) -> dict:
         with self._lock:
-            info = cp.load_and_validate(cp.step_directory(self.root, step), expected_step=step)
+            # Metadata-only probe: status polling must not re-extract or
+            # memory-map the weights/momentum arrays of every shard.
+            info = cp.probe_manifest(cp.step_directory(self.root, step), expected_step=step)
             return {
                 "step": info.step,
                 "total_rows": info.total_rows,
@@ -247,6 +249,13 @@ class CheckpointManager:
                     job.rows_done = done
                     job.total_rows = total
 
+            def peak(rows: int) -> None:
+                # Updated live, so a job that fails during validation still
+                # reports the largest window it actually used.
+                with self._lock:
+                    if rows > job.peak_buffered_rows:
+                        job.peak_buffered_rows = rows
+
             stats = convert(
                 self.root,
                 job.step,
@@ -254,6 +263,7 @@ class CheckpointManager:
                 job.dest_directory,
                 buffer_rows=self.buffer_rows,
                 progress_cb=progress,
+                peak_cb=peak,
             )
             with self._lock:
                 job.state = JOB_SUCCESS

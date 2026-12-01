@@ -20,14 +20,19 @@ conversion fail loudly with an integrity error instead of silently skipping.
 from __future__ import annotations
 
 import bisect
+import io
 import json
 import os
 import re
 import tempfile
+import zipfile
+import zlib
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
+
+from .npy_stream import NpyStreamReader, parse_npy_header_stream
 
 SHARD_PREFIX = "shard_"
 SHARD_SUFFIX = ".npz"
@@ -39,6 +44,13 @@ WEIGHTS_KEY = "weights"
 MOMENTUM_KEY = "momentum"
 STEP_KEY = "step"
 START_ROW_KEY = "start_row"
+
+# Every materialised array window (validation included) holds at most this
+# many rows of one array.  Memory-mapped pages do not count: only rows copied
+# out of the mapping are buffered.
+VALIDATE_BUFFER_ROWS = 256
+_ARRAY_KEYS = (WEIGHTS_KEY, MOMENTUM_KEY)
+_ALL_MEMBER_KEYS = (WEIGHTS_KEY, MOMENTUM_KEY, STEP_KEY, START_ROW_KEY)
 
 
 class CheckpointError(Exception):
@@ -138,15 +150,261 @@ def write_manifest(directory: str, manifest: dict) -> None:
         raise
 
 
-def load_and_validate(directory: str, expected_step: Optional[int] = None) -> CheckpointInfo:
+def _check_manifest_dims(manifest: dict, directory: str) -> Tuple[int, int, int, int, str]:
+    step = int(manifest["step"])
+    total_rows = int(manifest["total_rows"])
+    n_shards = int(manifest["n_shards"])
+    n_cols = int(manifest["n_cols"])
+    dtype = str(manifest["dtype"])
+    if total_rows <= 0 or n_shards <= 0 or n_cols <= 0:
+        raise CheckpointError(f"manifest in {directory} has non-positive dimensions")
+    return step, total_rows, n_shards, n_cols, dtype
+
+
+def _extract_member_to_tmp(npz_path: str, member: str) -> str:
+    """Extract one zip member to a temp file, forcing a full read.
+
+    Reading every byte through :class:`zipfile.ZipExtFile` makes the zip
+    layer verify the member CRC-32 (deflate and stored alike) and surface a
+    truncated member -- even when the damage is only at the very end of the
+    data.  The caller is responsible for unlinking the returned path.
+    """
+    fd, tmp_path = tempfile.mkstemp(prefix=".shard-member.", suffix=".npy")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(npz_path) as zf:
+            with zf.open(member) as src, open(tmp_path, "wb") as dst:
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+        return tmp_path
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def _load_scalar_member(npz_path: str, member: str, zf: Optional[zipfile.ZipFile] = None) -> np.ndarray:
+    """Read a small scalar .npy member (uses ``zf`` when already open)."""
+    if zf is None:
+        with zipfile.ZipFile(npz_path) as opened:
+            return _load_scalar_member(npz_path, member, opened)
+    with zf.open(f"{member}.npy") as src:
+        return np.load(io.BytesIO(src.read()))
+
+
+class _OpenedShard:
+    """A validated shard plus its mmap readers and temp files.
+
+    ``close()`` releases the mappings and deletes the extracted members.
+    """
+
+    def __init__(
+        self,
+        info: "ShardInfo",
+        readers: List[Tuple[str, NpyStreamReader]],
+    ):
+        self.info = info
+        # (member key, reader) pairs, currently weights + momentum.
+        self.readers = readers
+
+    def close(self) -> None:
+        for _key, reader in self.readers:
+            reader.close()
+            if os.path.exists(reader.path):
+                os.unlink(reader.path)
+        self.readers = []
+
+
+def _open_and_validate_shards(
+    directory: str,
+    step: int,
+    total_rows: int,
+    n_shards: int,
+    n_cols: int,
+    dtype: str,
+    buffer_rows: int = VALIDATE_BUFFER_ROWS,
+    peak_cb: Optional[Callable[[int], None]] = None,
+) -> List[_OpenedShard]:
+    """Validate every shard without ever materialising more than a window.
+
+    Per shard this proves:
+      * the zip opens and all four members are present,
+      * each member can be extracted end-to-end (CRC-32 checked, truncation
+        raised -- including damage confined to the tail),
+      * weights/momentum are 2-D C-order .npy arrays of the declared dtype
+        and column count with identical shapes, and their *full row range*
+        is readable (a truncated .npy fails when its mmap is built),
+      * the embedded step label equals the manifest step,
+      * the ``start_row`` labels tile ``[0, total_rows)`` with no holes or
+        overlaps.
+
+    Only windows of at most ``buffer_rows`` rows of one array are copied out
+    of the memory mappings; the mappings themselves are not counted as
+    buffered rows.
+    """
+    if buffer_rows <= 0:
+        raise CheckpointError("buffer_rows must be positive")
+    opened: List[_OpenedShard] = []
+    try:
+        shards: List[ShardInfo] = []
+        for rank in range(n_shards):
+            path = shard_path(directory, rank)
+            if not os.path.isfile(path):
+                raise CheckpointError(f"missing shard: {path}")
+            try:
+                with zipfile.ZipFile(path) as zf:
+                    names = set(zf.namelist())
+                    for key in _ALL_MEMBER_KEYS:
+                        if f"{key}.npy" not in names:
+                            raise CheckpointError(f"{path}: missing array {key!r}")
+
+                # Full extraction of every member: stored and deflate members
+                # are both CRC-checked here, and end truncation is detected.
+                tmp_paths = {
+                    key: _extract_member_to_tmp(path, f"{key}.npy") for key in _ARRAY_KEYS
+                }
+                try:
+                    shard_step = int(_load_scalar_member(path, STEP_KEY).item())
+                    start_row = int(_load_scalar_member(path, START_ROW_KEY).item())
+
+                    readers: List[Tuple[str, NpyStreamReader]] = []
+                    shapes: List[Tuple[int, int]] = []
+                    try:
+                        for key in _ARRAY_KEYS:
+                            try:
+                                reader = NpyStreamReader(tmp_paths[key])
+                            except ValueError as exc:
+                                raise CheckpointError(f"{path}: unreadable {key!r} ({exc})") from exc
+                            readers.append((key, reader))
+                            shapes.append(reader.shape)
+                            if str(reader.dtype) != dtype:
+                                raise CheckpointError(
+                                    f"{path}: {key} dtype {reader.dtype}, manifest says {dtype}"
+                                )
+                            if reader.shape[1] != n_cols:
+                                raise CheckpointError(
+                                    f"{path}: {reader.shape[1]} columns, manifest says {n_cols}"
+                                )
+                    except BaseException:
+                        for _key, reader in readers:
+                            reader.close()
+                        raise
+                finally:
+                    for tmp_path in tmp_paths.values():
+                        # The mmap keeps its own handle; drop our temp name.
+                        if os.path.exists(tmp_path):
+                            os.unlink(tmp_path)
+
+                weights_shape, momentum_shape = shapes
+                if weights_shape != momentum_shape:
+                    raise CheckpointError(
+                        f"{path}: weights shape {weights_shape} != momentum shape {momentum_shape}"
+                    )
+                if start_row < 0:
+                    raise CheckpointError(f"{path}: negative start_row {start_row}")
+                if shard_step != step:
+                    raise CheckpointError(
+                        f"{path}: step label {shard_step} disagrees with manifest step {step}"
+                    )
+
+                # Touch every row of both arrays in bounded windows so a
+                # damaged tail cannot escape notice.  At most buffer_rows
+                # rows of a single array are resident at any instant.
+                for _key, reader in readers:
+                    n_rows = reader.n_rows
+                    if n_rows <= 0:
+                        raise CheckpointError(f"{path}: shard rank {rank} contains no rows")
+                    for start in range(0, n_rows, buffer_rows):
+                        window = reader.read_rows(start, min(start + buffer_rows, n_rows))
+                        if peak_cb is not None:
+                            peak_cb(window.shape[0])
+
+                shards.append(
+                    ShardInfo(
+                        rank=rank,
+                        path=path,
+                        start_row=start_row,
+                        n_rows=weights_shape[0],
+                        step=shard_step,
+                    )
+                )
+                opened.append(_OpenedShard(shards[-1], readers))
+            except CheckpointError:
+                raise
+            except (zipfile.BadZipFile, OSError, ValueError, EOFError, zlib.error) as exc:
+                raise CheckpointError(f"{path}: unreadable shard ({exc})") from exc
+        cursor = 0
+        for info in shards:
+            if info.start_row != cursor:
+                if info.start_row < cursor:
+                    raise CheckpointError(
+                        f"overlapping shard rank {info.rank}: start_row {info.start_row} <= {cursor}"
+                    )
+                raise CheckpointError(
+                    f"missing rows [{cursor}, {info.start_row}) before shard rank {info.rank}"
+                )
+            cursor += info.n_rows
+        if cursor != total_rows:
+            raise CheckpointError(
+                f"row coverage mismatch: shards cover {cursor} rows, manifest total {total_rows}"
+            )
+        return opened
+    except BaseException:
+        for opened_shard in opened:
+            opened_shard.close()
+        raise
+
+
+def open_validated(
+    directory: str,
+    expected_step: Optional[int] = None,
+    buffer_rows: int = VALIDATE_BUFFER_ROWS,
+    peak_cb: Optional[Callable[[int], None]] = None,
+) -> Tuple[CheckpointInfo, List[_OpenedShard]]:
+    """Like :func:`load_and_validate` but keeps the mmap readers open.
+
+    The converter reuses these readers instead of extracting the source
+    members a second time.  The caller must close every returned shard.
+    """
+    manifest = _read_manifest(directory)
+    step = int(manifest["step"])
+    if expected_step is not None and step != expected_step:
+        raise CheckpointError(
+            f"step mismatch: requested {expected_step}, manifest says {step}"
+        )
+    _step, total_rows, n_shards, n_cols, dtype = _check_manifest_dims(manifest, directory)
+    opened = _open_and_validate_shards(
+        directory, step, total_rows, n_shards, n_cols, dtype,
+        buffer_rows=buffer_rows, peak_cb=peak_cb,
+    )
+    info = CheckpointInfo(
+        step=step,
+        directory=directory,
+        total_rows=total_rows,
+        n_shards=n_shards,
+        n_cols=n_cols,
+        dtype=dtype,
+        shards=[o.info for o in opened],
+    )
+    return info, opened
+
+
+def load_and_validate(
+    directory: str,
+    expected_step: Optional[int] = None,
+    buffer_rows: int = VALIDATE_BUFFER_ROWS,
+    peak_cb: Optional[Callable[[int], None]] = None,
+) -> CheckpointInfo:
     """Load a checkpoint set and prove its rows tile [0, total_rows) exactly.
 
-    Validates, per shard:
-      * the file opens and contains weights + momentum with matching shapes,
-      * the embedded step equals the manifest step (and ``expected_step``),
-      * shard ranks are 0..n-1 with no gaps,
-      * ``start_row`` values form a contiguous, non-overlapping cover of
-        ``[0, total_rows)`` with no holes.
+    Streaming variant: array members are memory mapped and scanned in windows
+    of at most ``buffer_rows`` rows (per array), so validating even a very
+    large shard never materialises the whole weights/momentum array.  Zip CRC
+    checks still run over every byte of every member.  ``peak_cb`` (if given)
+    is called with the largest window size seen so far.
 
     Raises :class:`CheckpointError` on any discrepancy.
     """
@@ -156,58 +414,79 @@ def load_and_validate(directory: str, expected_step: Optional[int] = None) -> Ch
         raise CheckpointError(
             f"step mismatch: requested {expected_step}, manifest says {step}"
         )
-    total_rows = int(manifest["total_rows"])
-    n_shards = int(manifest["n_shards"])
-    n_cols = int(manifest["n_cols"])
-    dtype = str(manifest["dtype"])
-    if total_rows <= 0 or n_shards <= 0 or n_cols <= 0:
-        raise CheckpointError(f"manifest in {directory} has non-positive dimensions")
+    _step, total_rows, n_shards, n_cols, dtype = _check_manifest_dims(manifest, directory)
+    opened = _open_and_validate_shards(
+        directory, step, total_rows, n_shards, n_cols, dtype,
+        buffer_rows=buffer_rows, peak_cb=peak_cb,
+    )
+    try:
+        return CheckpointInfo(
+            step=step,
+            directory=directory,
+            total_rows=total_rows,
+            n_shards=n_shards,
+            n_cols=n_cols,
+            dtype=dtype,
+            shards=[o.info for o in opened],
+        )
+    finally:
+        for opened_shard in opened:
+            opened_shard.close()
 
+
+def probe_manifest(directory: str, expected_step: Optional[int] = None) -> CheckpointInfo:
+    """Cheap metadata-only view of a checkpoint set.
+
+    Reads the manifest and only the scalar ``step`` / ``start_row`` members
+    of each shard; the weights/momentum arrays are never extracted or mapped.
+    Used by the status API so polling cannot turn into a full re-validation.
+    """
+    manifest = _read_manifest(directory)
+    step = int(manifest["step"])
+    if expected_step is not None and step != expected_step:
+        raise CheckpointError(
+            f"step mismatch: requested {expected_step}, manifest says {step}"
+        )
+    _step, total_rows, n_shards, n_cols, dtype = _check_manifest_dims(manifest, directory)
     shards: List[ShardInfo] = []
     for rank in range(n_shards):
         path = shard_path(directory, rank)
         if not os.path.isfile(path):
             raise CheckpointError(f"missing shard: {path}")
         try:
-            with np.load(path) as data:
-                keys = set(data.files)
-                for key in (WEIGHTS_KEY, MOMENTUM_KEY, STEP_KEY, START_ROW_KEY):
-                    if key not in keys:
+            with zipfile.ZipFile(path) as zf:
+                names = set(zf.namelist())
+                for key in _ALL_MEMBER_KEYS:
+                    if f"{key}.npy" not in names:
                         raise CheckpointError(f"{path}: missing array {key!r}")
-                weights = data[WEIGHTS_KEY]
-                momentum = data[MOMENTUM_KEY]
-                shard_step = int(np.asarray(data[STEP_KEY]).item())
-                start_row = int(np.asarray(data[START_ROW_KEY]).item())
+                shard_step = int(_load_scalar_member(path, STEP_KEY, zf).item())
+                start_row = int(_load_scalar_member(path, START_ROW_KEY, zf).item())
+                # Header only: the data bytes are neither copied nor mapped.
+                w_shape, w_dtype, w_fortran = parse_npy_header_from_zip(zf, f"{WEIGHTS_KEY}.npy")
+                m_shape, m_dtype, m_fortran = parse_npy_header_from_zip(zf, f"{MOMENTUM_KEY}.npy")
         except CheckpointError:
             raise
-        except Exception as exc:  # corrupted npz / truncated file ...
+        except (zipfile.BadZipFile, OSError, ValueError) as exc:
             raise CheckpointError(f"{path}: unreadable shard ({exc})") from exc
-
         if shard_step != step:
             raise CheckpointError(
                 f"{path}: step label {shard_step} disagrees with manifest step {step}"
             )
-        if weights.ndim != 2 or momentum.ndim != 2:
-            raise CheckpointError(f"{path}: weights/momentum must be 2-D")
-        if weights.shape != momentum.shape:
+        if w_fortran or m_fortran:
+            raise CheckpointError(f"{path}: fortran-order arrays are not supported")
+        if len(w_shape) != 2 or len(m_shape) != 2 or w_shape != m_shape:
+            raise CheckpointError(f"{path}: weights/momentum must be 2-D with matching shapes")
+        if w_shape[1] != n_cols:
+            raise CheckpointError(f"{path}: {w_shape[1]} columns, manifest says {n_cols}")
+        if str(w_dtype) != dtype or str(m_dtype) != dtype:
             raise CheckpointError(
-                f"{path}: weights shape {weights.shape} != momentum shape {momentum.shape}"
-            )
-        if weights.shape[1] != n_cols:
-            raise CheckpointError(
-                f"{path}: {weights.shape[1]} columns, manifest says {n_cols}"
-            )
-        if str(weights.dtype) != dtype or str(momentum.dtype) != dtype:
-            raise CheckpointError(
-                f"{path}: dtype {weights.dtype}/{momentum.dtype}, manifest says {dtype}"
+                f"{path}: dtype {w_dtype}/{m_dtype}, manifest says {dtype}"
             )
         if start_row < 0:
             raise CheckpointError(f"{path}: negative start_row {start_row}")
         shards.append(
-            ShardInfo(rank=rank, path=path, start_row=start_row, n_rows=weights.shape[0], step=shard_step)
+            ShardInfo(rank=rank, path=path, start_row=start_row, n_rows=w_shape[0], step=shard_step)
         )
-
-    # Contiguity / overlap / coverage check over global row numbers.
     cursor = 0
     for info in shards:
         if info.start_row != cursor:
@@ -225,7 +504,6 @@ def load_and_validate(directory: str, expected_step: Optional[int] = None) -> Ch
         raise CheckpointError(
             f"row coverage mismatch: shards cover {cursor} rows, manifest total {total_rows}"
         )
-
     return CheckpointInfo(
         step=step,
         directory=directory,
@@ -235,6 +513,12 @@ def load_and_validate(directory: str, expected_step: Optional[int] = None) -> Ch
         dtype=dtype,
         shards=shards,
     )
+
+
+def parse_npy_header_from_zip(zf: zipfile.ZipFile, member: str):
+    """Parse an .npy header straight from a zip member (no temp file)."""
+    with zf.open(member) as src:
+        return parse_npy_header_stream(src)
 
 
 def save_shard(

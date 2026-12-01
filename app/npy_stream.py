@@ -23,6 +23,37 @@ HEADER_VERSION = (1, 0)
 _ALIGNMENT = 64
 
 
+def parse_npy_header_stream(fh: BinaryIO) -> Tuple[Tuple[int, ...], np.dtype, bool]:
+    """Parse a .npy header from an open binary stream (no data is read).
+
+    Returns ``(shape, dtype, fortran_order)``.  Headers are Python literal
+    dicts; they are evaluated with no builtins so an untrusted file cannot
+    execute code through its header.
+    """
+    magic = fh.read(6)
+    if magic != MAGIC:
+        raise ValueError("not a .npy file (bad magic)")
+    major, minor = fh.read(2)
+    if major == 1:
+        (hlen,) = struct.unpack("<H", fh.read(2))
+    elif major == 2:
+        (hlen,) = struct.unpack("<I", fh.read(4))
+    else:
+        raise ValueError(f"unsupported npy version {major}.{minor}")
+    header = fh.read(hlen).decode("latin1")
+    meta = eval(header, {"__builtins__": {}}, {})  # npy headers are literal dicts
+    fortran_order = bool(meta["fortran_order"])
+    dtype = np.dtype(meta["descr"])
+    shape = tuple(meta["shape"])
+    return shape, dtype, fortran_order
+
+
+def parse_npy_header(path: str) -> Tuple[Tuple[int, ...], np.dtype, bool]:
+    """Read only the .npy header of ``path`` (no data is materialised)."""
+    with open(path, "rb") as fh:
+        return parse_npy_header_stream(fh)
+
+
 def _dtype_descr(dtype: np.dtype) -> str:
     """Return the .npy header descr for a native little-endian dtype."""
     if dtype.byteorder == ">":
@@ -95,26 +126,17 @@ class NpyStreamReader:
 
     def __init__(self, path: str):
         self.path = path
-        with open(path, "rb") as fh:
-            magic = fh.read(6)
-            if magic != MAGIC:
-                raise ValueError(f"{path}: not a .npy file (bad magic)")
-            major, minor = fh.read(2)
-            if major == 1:
-                (hlen,) = struct.unpack("<H", fh.read(2))
-            elif major == 2:
-                (hlen,) = struct.unpack("<I", fh.read(4))
-            else:
-                raise ValueError(f"{path}: unsupported npy version {major}.{minor}")
-            header = fh.read(hlen).decode("latin1")
-        meta = eval(header, {"__builtins__": {}}, {})  # npy headers are literal dicts
-        self.fortran_order = bool(meta["fortran_order"])
+        shape, dtype, fortran_order = parse_npy_header(path)
+        self.fortran_order = fortran_order
         if self.fortran_order:
             raise ValueError(f"{path}: fortran-order arrays are not supported")
-        self.dtype = np.dtype(meta["descr"])
-        self.shape = tuple(meta["shape"])
+        self.dtype = dtype
+        self.shape = shape
         if len(self.shape) != 2:
             raise ValueError(f"{path}: only 2-D arrays are supported, shape={self.shape}")
+        # np.load opens the file read-only and maps it; no row data is copied.
+        # A truncated .npy (header promises more rows than the file holds)
+        # fails right here, before any window is ever materialised.
         self._mmap = np.load(path, mmap_mode="r")
         if self._mmap.shape != self.shape or self._mmap.dtype != self.dtype:
             raise ValueError(f"{path}: header/data mismatch")

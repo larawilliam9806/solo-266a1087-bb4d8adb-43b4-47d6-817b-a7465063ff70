@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 
 import numpy as np
 
@@ -189,8 +190,10 @@ class ConversionCorrectnessTests(unittest.TestCase):
             NpyStreamReader.read_rows = original
         self.assertTrue(seen)
         self.assertLessEqual(max(seen), 37)
-        # Weights and momentum of every row => twice the row count in reads.
-        self.assertEqual(sum(seen), 2049 * 2)
+        # Every row of both arrays is read once during the source validation
+        # scan, once during the copy, and once during the output self-check:
+        # three full passes, all bounded to the same window size.
+        self.assertEqual(sum(seen), 2049 * 2 * 3)
 
     def test_manifest_records_partition_and_buffer(self):
         make_source_checkpoint(self.root, step=3, total_rows=10)
@@ -267,6 +270,250 @@ class IntegrityErrorTests(unittest.TestCase):
         manifest["total_rows"] = 99
         cp.write_manifest(directory, manifest)
         self._convert_expect_failure()
+
+
+def _rewrite_shard_compression(path: str, compression: int) -> None:
+    """Re-pack an .npz shard keeping its members but changing compression."""
+    with zipfile.ZipFile(path) as zf:
+        members = {name: zf.read(name) for name in zf.namelist()}
+    fd, tmp_path = tempfile.mkstemp(suffix=".npz")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=compression) as zf:
+            for name, payload in members.items():
+                zf.writestr(name, payload)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def _corrupt_stored_member_tail(path: str, member: str, n_bytes: int = 8) -> None:
+    """Flip bytes at the physical end of a STORED member (CRC must fail)."""
+    with zipfile.ZipFile(path) as zf:
+        info = zf.getinfo(member)
+        self_contained = info.compress_type == zipfile.ZIP_STORED
+    if not self_contained:
+        raise AssertionError("helper only handles STORED members")
+    offset = info.header_offset + 30 + info.compress_size - n_bytes
+    with open(path, "r+b") as fh:
+        fh.seek(offset)
+        original = fh.read(n_bytes)
+        fh.seek(offset)
+        fh.write(bytes(b ^ 0xFF for b in original))
+
+
+def _truncate_stored_member_tail(path: str, member: str, n_bytes: int) -> None:
+    """Shrink a member's local data while keeping the central directory.
+
+    The zip central directory still describes the original member length, so
+    reading the member hits the declared boundary before the real data ends:
+    zipfile returns the short payload without complaining, and the truncated
+    .npy is rejected when its memory map is built.
+    """
+    with zipfile.ZipFile(path) as zf:
+        infos = zf.infolist()
+        payloads = {i.filename: zf.read(i.filename) for i in infos}
+    if member not in payloads:
+        raise KeyError(member)
+    payloads[member] = payloads[member][:-n_bytes]
+    fd, tmp_path = tempfile.mkstemp(suffix=".npz")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            for info in infos:
+                zf.writestr(info.filename, payloads[info.filename])
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def _truncate_npy_member_payload(path: str, member: str, n_bytes: int) -> None:
+    """Chop bytes off an .npy member while keeping its zip entry CRC valid.
+
+    The zip layer stays happy (the stored bytes match their own CRC), but the
+    .npy header still promises the original shape, so building the mmap must
+    fail -- this is truncation damage confined to the data tail.
+    """
+    with zipfile.ZipFile(path) as zf:
+        infos = zf.infolist()
+        payloads = {i.filename: zf.read(i.filename) for i in infos}
+    payloads[member] = payloads[member][:-n_bytes]
+    fd, tmp_path = tempfile.mkstemp(suffix=".npz")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            for info in infos:
+                zf.writestr(info.filename, payloads[info.filename])
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+class StreamingValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = os.path.join(self.tmp, "data")
+        make_source_checkpoint(self.root, step=1, total_rows=2000, n_cols=7)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_validation_peak_never_exceeds_256_rows(self):
+        peaks = []
+        cp.load_and_validate(
+            cp.step_directory(self.root, 1), expected_step=1, peak_cb=peaks.append
+        )
+        self.assertTrue(peaks)
+        self.assertLessEqual(max(peaks), 256)
+        # Each source shard holds 500 rows: windows are 256, 244 per array,
+        # so the smallest observed window is the 244-row remainder.
+        self.assertEqual(max(peaks), 256)
+        self.assertEqual(min(peaks), 244)
+
+    def test_conversion_peak_covers_validation_and_copy(self):
+        seen = []
+        dest = cp.job_directory(self.root, "peak")
+        stats = convert(
+            self.root, 1, 2, dest,
+            peak_cb=lambda value: seen.append(value),
+        )
+        self.assertTrue(stats.succeeded)
+        self.assertLessEqual(stats.peak_buffered_rows, CONVERT_BUFFER_ROWS)
+        self.assertEqual(max(seen), stats.peak_buffered_rows)
+        self.assertGreater(seen[0], 0)  # source validation reports before any copy
+
+    def test_compressed_and_stored_npz_both_convert(self):
+        directory = cp.step_directory(self.root, 1)
+        # Re-pack one shard STORED and others DEFLATED; both must work.
+        _rewrite_shard_compression(cp.shard_path(directory, 0), zipfile.ZIP_STORED)
+        _rewrite_shard_compression(cp.shard_path(directory, 1), zipfile.ZIP_DEFLATED)
+        _rewrite_shard_compression(cp.shard_path(directory, 2), zipfile.ZIP_DEFLATED)
+        dest = cp.job_directory(self.root, "mixedzip")
+        stats = convert(self.root, 1, 3, dest)
+        self.assertTrue(stats.succeeded)
+        info = cp.load_and_validate(dest, expected_step=1)
+        self.assertEqual(info.n_shards, 3)
+        # Row-by-row content still matches a direct numpy load of the source.
+        src = cp.load_and_validate(directory, expected_step=1)
+        src_w = np.concatenate([np.load(s.path)["weights"] for s in src.shards])
+        got_w = np.concatenate(
+            [np.load(s.path)["weights"] for s in cp.load_and_validate(dest, 1).shards]
+        )
+        np.testing.assert_array_equal(got_w, src_w)
+
+    def test_stored_crc_mismatch_at_tail_fails_and_rolls_back(self):
+        path = cp.shard_path(cp.step_directory(self.root, 1), 2)
+        _corrupt_stored_member_tail(path, f"{cp.WEIGHTS_KEY}.npy")
+        dest = cp.job_directory(self.root, "crc")
+        with self.assertRaises(cp.CheckpointError) as ctx:
+            convert(self.root, 1, 2, dest)
+        self.assertIn("CRC", str(ctx.exception))
+        self.assertFalse(os.path.exists(dest))
+
+    def test_compressed_crc_mismatch_at_tail_fails(self):
+        directory = cp.step_directory(self.root, 1)
+        path = cp.shard_path(directory, 0)
+        _rewrite_shard_compression(path, zipfile.ZIP_DEFLATED)
+        with zipfile.ZipFile(path) as zf:
+            info = zf.getinfo(f"{cp.MOMENTUM_KEY}.npy")
+            offset = info.header_offset + 30 + info.compress_size - 3
+        with open(path, "r+b") as fh:
+            fh.seek(offset)
+            fh.write(b"\x00\x00\x00")
+        with self.assertRaises(cp.CheckpointError):
+            cp.load_and_validate(directory, expected_step=1)
+
+    def test_member_truncation_at_tail_fails(self):
+        directory = cp.step_directory(self.root, 1)
+        path = cp.shard_path(directory, 1)
+        _truncate_stored_member_tail(path, f"{cp.WEIGHTS_KEY}.npy", n_bytes=512)
+        with self.assertRaises(cp.CheckpointError):
+            cp.load_and_validate(directory, expected_step=1)
+
+    def test_npy_payload_truncated_at_tail_fails(self):
+        directory = cp.step_directory(self.root, 1)
+        path = cp.shard_path(directory, 3)
+        _truncate_npy_member_payload(path, f"{cp.MOMENTUM_KEY}.npy", n_bytes=64)
+        with self.assertRaises(cp.CheckpointError) as ctx:
+            cp.load_and_validate(directory, expected_step=1)
+        self.assertIn("unreadable", str(ctx.exception))
+
+    def test_failed_conversion_still_reports_peak_and_cleans_output(self):
+        # Corrupt only the tail of the *last* source shard: shards 0..2 scan
+        # their full windows first, so a non-zero peak is observed before the
+        # integrity error aborts the job.
+        path = cp.shard_path(cp.step_directory(self.root, 1), 3)
+        _corrupt_stored_member_tail(path, f"{cp.WEIGHTS_KEY}.npy")
+        peaks = []
+        dest = cp.job_directory(self.root, "failedpeak")
+        with self.assertRaises(cp.CheckpointError):
+            convert(self.root, 1, 2, dest, peak_cb=peaks.append)
+        self.assertTrue(peaks, "validation windows must be recorded before the error")
+        self.assertLessEqual(max(peaks), CONVERT_BUFFER_ROWS)
+        self.assertFalse(os.path.exists(dest))
+
+    def test_output_selfcheck_failure_rolls_back(self):
+        directory = cp.step_directory(self.root, 1)
+        real_validate = cp.load_and_validate
+
+        def flaky_validate(target_dir, expected_step=None, buffer_rows=256, peak_cb=None):
+            info = real_validate(
+                target_dir, expected_step=expected_step,
+                buffer_rows=buffer_rows, peak_cb=peak_cb,
+            )
+            # Simulate a damaged output shard reaching the self-check only.
+            if os.path.abspath(target_dir) != os.path.abspath(directory):
+                _corrupt_stored_member_tail(
+                    cp.shard_path(target_dir, 0), f"{cp.WEIGHTS_KEY}.npy"
+                )
+                return real_validate(
+                    target_dir, expected_step=expected_step,
+                    buffer_rows=buffer_rows, peak_cb=peak_cb,
+                )
+            return info
+
+        cp.load_and_validate = flaky_validate
+        try:
+            dest = cp.job_directory(self.root, "outfail")
+            with self.assertRaises(cp.CheckpointError):
+                convert(self.root, 1, 2, dest)
+        finally:
+            cp.load_and_validate = real_validate
+        self.assertFalse(os.path.exists(dest))
+
+    def test_probe_manifest_is_metadata_only(self):
+        directory = cp.step_directory(self.root, 1)
+        extracted = []
+        original = cp._extract_member_to_tmp
+
+        def no_extract(npz_path, member):  # type: ignore[no-untyped-def]
+            extracted.append(member)
+            return original(npz_path, member)
+
+        cp._extract_member_to_tmp = no_extract
+        try:
+            info = cp.probe_manifest(directory, expected_step=1)
+        finally:
+            cp._extract_member_to_tmp = original
+        self.assertEqual(extracted, [])  # no array member extracted or mapped
+        self.assertEqual(info.total_rows, 2000)
+        self.assertEqual(info.n_shards, 4)
+
+    def test_probe_still_detects_bad_step_label(self):
+        directory = cp.step_directory(self.root, 1)
+        with np.load(cp.shard_path(directory, 0)) as data:
+            cp.save_shard(
+                directory, 0, data[cp.WEIGHTS_KEY], data[cp.MOMENTUM_KEY],
+                step=99, start_row=int(data[cp.START_ROW_KEY]),
+            )
+        with self.assertRaises(cp.CheckpointError):
+            cp.probe_manifest(directory, expected_step=1)
 
 
 class ManagerTests(unittest.TestCase):
@@ -462,6 +709,35 @@ class FlaskApiTests(unittest.TestCase):
         # Download blocked after failure.
         res = self.client.get(f"/api/conversions/{job_id}/download/0/weights")
         self.assertEqual(res.status_code, 409)
+
+    def test_failed_job_reports_peak_through_http(self):
+        # Damage the last source shard's tail so earlier shards already
+        # produced bounded validation windows before the failure.
+        self.client.post("/api/checkpoints", json={
+            "step": 1, "total_rows": 1000, "n_cols": 4, "n_shards": 4})
+        directory = cp.step_directory(self.root, 1)
+        shard = cp.shard_path(directory, 3)
+        with zipfile.ZipFile(shard) as zf:
+            info = zf.getinfo(f"{cp.WEIGHTS_KEY}.npy")
+            offset = info.header_offset + 30 + info.compress_size - 6
+        with open(shard, "r+b") as fh:
+            fh.seek(offset)
+            fh.write(b"\xff" * 6)
+        res = self.client.post("/api/conversions", json={"step": 1, "target_ranks": 2})
+        job_id = res.get_json()["job_id"]
+        for _ in range(200):
+            job = self.client.get(f"/api/conversions/{job_id}").get_json()
+            if job["state"] in ("success", "failed"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(job["state"], "failed")
+        # The UI must show the peak the failed job actually used.
+        self.assertGreater(job["peak_buffered_rows"], 0)
+        self.assertLessEqual(job["peak_buffered_rows"], 256)
+        # And the failed output is not downloadable.
+        self.assertEqual(
+            self.client.get(f"/api/conversions/{job_id}/download/0/weights").status_code, 409
+        )
 
     def test_unknown_job_404(self):
         self.assertEqual(self.client.get("/api/conversions/nope").status_code, 404)
