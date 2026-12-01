@@ -1,0 +1,19 @@
+services:
+  converter:
+    build: .
+    image: checkpoint-rank-converter:latest
+    ports:
+      - "8000:8000"
+    environment:
+      CHECKPOINT_ROOT: /data
+      SEED_SAMPLES: "1"
+    volumes:
+      - checkpoint-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/state', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  checkpoint-data:

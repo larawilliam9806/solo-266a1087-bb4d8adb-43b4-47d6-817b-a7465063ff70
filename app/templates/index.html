@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>检查点 Rank 缩编转换台</title>
+  <style>
+    :root { --line:#d7dbe2; --bg:#f6f7f9; --ok:#1a7f4b; --err:#b3261e; --busy:#9a6700; }
+    * { box-sizing: border-box; }
+    body { margin:0; font:14px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:#1f2430; }
+    header { background:#1f2430; color:#fff; padding:16px 24px; }
+    header h1 { margin:0; font-size:18px; }
+    header p { margin:4px 0 0; color:#b9c0cc; font-size:12px; }
+    main { max-width:1080px; margin:20px auto; padding:0 16px; display:grid; gap:16px; }
+    .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:16px 18px; }
+    .card h2 { margin:0 0 12px; font-size:15px; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th,td { border:1px solid var(--line); padding:6px 8px; text-align:left; }
+    th { background:#f0f2f5; }
+    .row { display:flex; flex-wrap:wrap; gap:12px; align-items:end; }
+    label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:#555d6b; }
+    input,select { padding:7px 9px; border:1px solid var(--line); border-radius:6px; font-size:13px; min-width:120px; }
+    button { padding:8px 16px; border:0; border-radius:6px; background:#2b5cd3; color:#fff; font-size:13px; cursor:pointer; }
+    button.secondary { background:#5b6472; }
+    button:disabled { background:#a9b0bc; cursor:not-allowed; }
+    .pill { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; }
+    .pill.running { background:#fff3cd; color:var(--busy); }
+    .pill.success { background:#d7f0e1; color:var(--ok); }
+    .pill.failed,.pill.pending { background:#fbe1df; color:var(--err); }
+    .muted { color:#6b7280; font-size:12px; }
+    .err { color:var(--err); font-size:13px; white-space:pre-wrap; }
+    .ok { color:var(--ok); }
+    .bar { height:10px; background:#eef0f4; border-radius:999px; overflow:hidden; }
+    .bar > div { height:100%; background:#2b5cd3; width:0; transition:width .3s; }
+    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+    @media (max-width:820px){ .grid2{ grid-template-columns:1fr; } }
+    code { background:#f0f2f5; padding:1px 5px; border-radius:4px; }
+    a.dl { margin-right:8px; white-space:nowrap; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>训练检查点 Rank 缩编转换台</h1>
+  <p>源 {{ source_ranks }} 个 rank → 目标 {{ min_ranks }}～{{ max_ranks }} 个 rank ｜ 按全局行号连续均分，余行优先给小编号 rank ｜ 转换缓冲上限 256 行</p>
+</header>
+<main>
+  <section class="card">
+    <h2>① 可选源检查点（仅最近两个完整步）</h2>
+    <div id="steps"><span class="muted">加载中…</span></div>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
+      <h2>② 发起转换（一次仅一项）</h2>
+      <div class="row">
+        <label>源步号
+          <select id="convStep"></select>
+        </label>
+        <label>目标 rank 数
+          <select id="convRanks"></select>
+        </label>
+        <button id="btnConvert">开始转换</button>
+      </div>
+      <p class="muted" style="margin-top:10px">校验失败（缺行 / 重叠 / 步号不符）会整套报错并回滚，不产生可下载文件。</p>
+      <div id="convMsg"></div>
+    </div>
+
+    <div class="card">
+      <h2>③ 模拟保存新检查点（转换期间仍可用）</h2>
+      <div class="row">
+        <label>步号 <input id="saveStep" type="number" min="0" value="3"></label>
+        <label>总行数 <input id="saveRows" type="number" min="1" value="1000"></label>
+        <label>列数 <input id="saveCols" type="number" min="1" value="6"></label>
+        <label>源 rank 数 <input id="saveShards" type="number" min="1" value="{{ source_ranks }}"></label>
+        <button class="secondary" id="btnSave">保存检查点</button>
+      </div>
+      <div id="saveMsg" style="margin-top:10px"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>④ 转换任务与下载</h2>
+    <div id="jobs"><span class="muted">暂无任务</span></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const ranksSel = $("convRanks");
+for (let r = {{ min_ranks }}; r <= {{ max_ranks }}; r++) {
+  const o = document.createElement("option");
+  o.value = r; o.textContent = r + " 个 rank";
+  ranksSel.appendChild(o);
+}
+
+function esc(s){ return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+
+async function api(path, opts){
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+function renderSteps(steps){
+  const sel = $("convStep");
+  const current = sel.value;
+  sel.innerHTML = "";
+  if (!steps.length){
+    $("steps").innerHTML = '<span class="muted">还没有完整检查点，可用下方“模拟保存”生成。</span>';
+    return;
+  }
+  let html = '<table><thead><tr><th>步号</th><th>总行数</th><th>rank 数</th><th>列数 / dtype</th><th>各片行区间 [start, start+n)</th></tr></thead><tbody>';
+  for (const s of steps){
+    if (s.error){ html += `<tr><td>${s.step}</td><td colspan="4" class="err">${esc(s.error)}</td></tr>`; continue; }
+    const ranges = s.shards.map(x => `r${x.rank}:[${x.start_row},${x.start_row+x.n_rows})`).join(" ");
+    html += `<tr><td><b>${s.step}</b></td><td>${s.total_rows}</td><td>${s.n_shards}</td><td>${s.n_cols} / ${esc(s.dtype)}</td><td><code>${esc(ranges)}</code></td></tr>`;
+    const o = document.createElement("option");
+    o.value = s.step; o.textContent = "步 " + s.step + "（" + s.total_rows + " 行）";
+    sel.appendChild(o);
+  }
+  html += "</tbody></table>";
+  $("steps").innerHTML = html;
+  if ([...sel.options].some(o => o.value === current)) sel.value = current;
+}
+
+function jobCard(j){
+  const pill = `<span class="pill ${j.state}">${esc(j.state)}</span>`;
+  const pct = Math.round((j.progress || 0) * 100);
+  const parts = j.partition.map(p => `r${p.rank}:[${p.start_row},${p.end_row})`).join(" ");
+  let dl = "";
+  if (j.state === "success"){
+    dl = '<div style="margin-top:8px">' + [...Array(j.target_ranks).keys()].map(r =>
+      `<a class="dl" href="/api/conversions/${j.job_id}/download/${r}/weights">⬇ r${r} 权重</a>` +
+      `<a class="dl" href="/api/conversions/${j.job_id}/download/${r}/momentum">⬇ r${r} 动量</a>`
+    ).join("<br>") + "</div>";
+  }
+  const err = j.error ? `<div class="err" style="margin-top:8px">${esc(j.error)}</div>` : "";
+  return `<div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:10px">
+    <div><b>任务 ${esc(j.job_id)}</b> · 源步 ${j.step} → ${j.target_ranks} rank · ${pill}
+      <span class="muted">${j.rows_done}/${j.total_rows} 行（${pct}%）· 峰值缓冲 ${j.peak_buffered_rows} 行</span></div>
+    <div class="bar" style="margin-top:8px"><div style="width:${pct}%"></div></div>
+    <div class="muted" style="margin-top:6px">分片：<code>${esc(parts)}</code></div>
+    ${dl}${err}
+  </div>`;
+}
+
+async function refresh(){
+  try {
+    const state = await api("/api/state");
+    renderSteps(state.selectable_steps);
+    $("btnConvert").disabled = !!state.active_job;
+    $("jobs").innerHTML = state.jobs.length ? state.jobs.slice().reverse().map(jobCard).join("") : '<span class="muted">暂无任务</span>';
+  } catch (e){
+    $("steps").innerHTML = '<span class="err">' + esc(e.message) + "</span>";
+  }
+}
+
+$("btnConvert").addEventListener("click", async () => {
+  $("convMsg").innerHTML = '<span class="muted">提交中…</span>';
+  try {
+    const j = await api("/api/conversions", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({ step: Number($("convStep").value), target_ranks: Number($("convRanks").value) })
+    });
+    $("convMsg").innerHTML = `<span class="ok">已启动任务 ${esc(j.job_id)}</span>`;
+  } catch (e){
+    $("convMsg").innerHTML = '<span class="err">' + esc(e.message) + "</span>";
+  }
+  refresh();
+});
+
+$("btnSave").addEventListener("click", async () => {
+  $("saveMsg").innerHTML = '<span class="muted">保存中…</span>';
+  try {
+    const body = {
+      step: Number($("saveStep").value),
+      total_rows: Number($("saveRows").value),
+      n_cols: Number($("saveCols").value),
+      n_shards: Number($("saveShards").value),
+    };
+    const r = await api("/api/checkpoints", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)
+    });
+    $("saveMsg").innerHTML = `<span class="ok">✓ 步 ${r.saved.step} 已保存（${r.saved.total_rows} 行 / ${r.saved.n_shards} 片）</span>`;
+    $("saveStep").value = body.step + 1;
+  } catch (e){
+    $("saveMsg").innerHTML = '<span class="err">' + esc(e.message) + "</span>";
+  }
+  refresh();
+});
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
